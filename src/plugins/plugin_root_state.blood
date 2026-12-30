@@ -274,14 +274,20 @@ priv fn plugin_merge_inline_and_answers(
             answer_rows.push(plugin_answer_display_row(p.uri_key, p.pack_title, p.symbol, p.tint, p.grants.sensitive, card))
         }
     }
+    let waiting_override = false
     for ap in answer_providers {
-        if ap.last_query != query { continue }
+        if ap.last_query != query {
+            // While an override_calc provider is still evaluating this query, hold back
+            // built-in Calc/Convert rows so the Answer card doesn't flicker between engines.
+            if ap.override_calc { waiting_override = true }
+            continue
+        }
         if ap.answer is .Some(card) && card.from.len() > 0 && card.value.len() > 0 {
             if card.replace_builtin || ap.override_calc { replace_builtin = true }
             answer_rows.push(plugin_answer_display_row(ap.uri_key, ap.pack_title, ap.symbol, ap.tint, ap.sensitive, card))
         }
     }
-    if replace_builtin {
+    if replace_builtin || waiting_override {
         let kept: Vec<DisplayRow> = Vec.with_capacity<DisplayRow>(rows.len())
         for r in rows {
             if r.kind is DisplayRowKind.Calc || r.kind is DisplayRowKind.Convert { continue }
@@ -323,7 +329,7 @@ priv fn plugin_merge_inline_and_answers(
             }
         }
     }
-    if answer_rows.len() == 0 && normal_rows.len() == 0 && fb_rows.len() == 0 && !replace_builtin { return () }
+    if answer_rows.len() == 0 && normal_rows.len() == 0 && fb_rows.len() == 0 && !replace_builtin && !waiting_override { return () }
     let out: Vec<DisplayRow> = Vec.with_capacity<DisplayRow>(answer_rows.len() + rows.len() + normal_rows.len() + fb_rows.len())
     out.append_move(move answer_rows)
     for i: u64 in 0..first_fb {
