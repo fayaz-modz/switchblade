@@ -255,7 +255,7 @@ priv fn plugin_answer_display_row(
 /// inserted before fallback rows; `fallback_only` items are appended only when `rows`
 /// has zero non-fallback regular rows.
 priv fn plugin_merge_inline_rows(mut rows: Vec<DisplayRow>, providers: Vec<InlineProvider>, query: str) {
-    plugin_merge_inline_and_answers(mut rows, providers, [], query)
+    plugin_merge_inline_and_answers(mut rows, providers, [], query, false)
 }
 
 priv fn plugin_merge_inline_and_answers(
@@ -263,6 +263,7 @@ priv fn plugin_merge_inline_and_answers(
     providers: Vec<InlineProvider>,
     answer_providers: Vec<AnswerScriptProvider>,
     query: str,
+    answer_pending: bool,
 ) {
     if std.text.trim(query).len() == 0 || (providers.len() == 0 && answer_providers.len() == 0) { return () }
     let answer_rows: Vec<DisplayRow> = []
@@ -277,9 +278,11 @@ priv fn plugin_merge_inline_and_answers(
     let waiting_override = false
     for ap in answer_providers {
         if ap.last_query != query {
-            // While an override_calc provider is still evaluating this query, hold back
-            // built-in Calc/Convert rows so the Answer card doesn't flicker between engines.
-            if ap.override_calc { waiting_override = true }
+            // Only hold back built-in Calc/Convert when an override_calc provider is actively
+            // scheduled or in flight for this query; never suppress when disabled/idle.
+            if ap.override_calc && (answer_pending || ap.active_seq != 0) {
+                waiting_override = true
+            }
             continue
         }
         if ap.answer is .Some(card) && card.from.len() > 0 && card.value.len() > 0 {

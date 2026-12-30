@@ -118,20 +118,25 @@ priv fn app_answer_prepare(mut st: LauncherState, now_ns: u64) {
         }
         return ()
     }
+    if !ans_has_enabled(st.catalog.exts, st.overrides) {
+        st.live.plugin_root.answer_pending_query = ""
+        st.live.plugin_root.answer_due_ns = 0
+        st.live.plugin_root.answer_providers.clear()
+        st.live.plugin_root.answer_worker_reqs.clear()
+        st.live.plugin_root.answer_worker_busy = false
+        return ()
+    }
     if st.query != st.live.plugin_root.answer_pending_query {
-        if ans_has_enabled(st.catalog.exts, st.overrides) {
-            st.live.plugin_root.answer_pending_query = st.query.clone()
-            st.live.plugin_root.answer_due_ns = now_ns + ans_min_debounce_ns(st.catalog.exts, st.overrides)
-        } else {
-            st.live.plugin_root.answer_pending_query = ""
-            st.live.plugin_root.answer_due_ns = 0
-        }
+        st.live.plugin_root.answer_pending_query = st.query.clone()
+        st.live.plugin_root.answer_due_ns = now_ns + ans_min_debounce_ns(st.catalog.exts, st.overrides)
     }
 }
 
 priv fn app_answer_on_hide(mut st: LauncherState) {
     st.live.plugin_root.answer_due_ns = 0
     st.live.plugin_root.answer_pending_query = ""
+    st.live.plugin_root.answer_worker_reqs.clear()
+    st.live.plugin_root.answer_worker_busy = false
     for i: u64 in 0..st.live.plugin_root.answer_providers.len() {
         st.live.plugin_root.answer_providers[i].answer = .None
         st.live.plugin_root.answer_providers[i].last_query = ""

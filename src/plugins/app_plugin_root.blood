@@ -231,7 +231,8 @@ priv fn app_plugin_inline_prepare(mut st: LauncherState, now_ns: u64) {
 
 /// Merge fresh inline provider rows into `st.rows`.
 priv fn app_plugin_merge_inline_rows(mut st: LauncherState) {
-    plugin_merge_inline_and_answers(mut st.rows, st.live.plugin_root.inline_providers, st.live.plugin_root.answer_providers, st.query)
+    let answer_pending = st.live.plugin_root.answer_due_ns > 0 && st.live.plugin_root.answer_pending_query == st.query
+    plugin_merge_inline_and_answers(mut st.rows, st.live.plugin_root.inline_providers, st.live.plugin_root.answer_providers, st.query, answer_pending)
 }
 
 /// Close and drop all inline provider instances on panel hide, cancelling in-flight HTTP.

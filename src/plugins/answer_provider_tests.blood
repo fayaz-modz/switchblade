@@ -125,7 +125,7 @@ test "plugin_merge_inline_and_answers promotes AnswerCard and replaces built-in 
         last_query: "2+2",
         answer: .Some(plugin.answer("2+2", "4 (exact)", op: "arrow", replace_builtin: true)),
     }
-    plugin_merge_inline_and_answers(mut rows, [], [ap], "2+2")
+    plugin_merge_inline_and_answers(mut rows, [], [ap], "2+2", false)
     assert rows.len() == 2
     assert rows[0].kind is DisplayRowKind.PluginInline
     assert rows[0].title == "4 (exact)"
@@ -133,6 +133,14 @@ test "plugin_merge_inline_and_answers promotes AnswerCard and replaces built-in 
     assert row_is_answer(rows[0])
     assert answer_op_symbol(rows[0]) == "arrow.right"
     assert rows[1].kind is DisplayRowKind.App
+
+    // When an override_calc provider is idle/removed (not pending, active_seq == 0), built-in stays visible.
+    let idle_rows: Vec<DisplayRow> = [
+        DisplayRow { kind: DisplayRowKind.Calc, title: "4", subtitle: "", kind_label: "Calculator", copy_text: "4", answer_from: "2+2" },
+    ]
+    let stale_ap = AnswerScriptProvider { uri_key: "ext:qalc-ans/answer", override_calc: true, last_query: "1+1", active_seq: 0 }
+    plugin_merge_inline_and_answers(mut idle_rows, [], [stale_ap], "2+2", false)
+    assert idle_rows.len() == 1 && (idle_rows[0].kind is DisplayRowKind.Calc)
 }
 
 test "app_answer_workers_tick runs a persistent stdio worker via std.sys.spawn_io" {
@@ -144,6 +152,30 @@ test "app_answer_workers_tick runs a persistent stdio worker via std.sys.spawn_i
         st.headless = false
         st.mode = ViewMode.Root
         st.query = "1GB / 2MB/s"
+        st.catalog.exts.items = [ExtCmd {
+            id: ExtCmdId { raw: 0 },
+            pack_id: 0,
+            uri_key: "ext:test-ans/answer",
+            pack_title: "Qalculate",
+            pack_title_lower: "qalculate",
+            pack_ws_mask: 0,
+            title: "Qalculate",
+            title_lower: "qalculate",
+            ws_mask: 0,
+            subtitle: "",
+            symbol: "equal",
+            tint: ExtTint.Teal,
+            app_path: "",
+            mode: ScriptMode.Compact,
+            exec: ExtExec.Argv { argv: ["/bin/sh"] },
+            keyword_lower: "",
+            kws_lower: [],
+            kws_ws: [],
+            answer_mode: true,
+            override_calc: true,
+            answer_format: ExtAnswerFormat.Json,
+            worker_mode: ExtWorkerMode.Stdio,
+        }]
         st.live.plugin_root.answer_pending_query = "1GB / 2MB/s"
         st.live.plugin_root.answer_providers = [AnswerScriptProvider {
             uri_key: "ext:test-ans/answer",
