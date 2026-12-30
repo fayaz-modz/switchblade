@@ -532,6 +532,8 @@ priv fn app_finish_scripts(mut st: LauncherState, mut vs: LauncherViewState, hos
         if raw.len() == 0 { break () }
         n = n + 1
         if ScriptCatalog.parse_result_wire(raw) is .Some(res) {
+            if app_answer_script_result(mut st, host, res, now_ns) { continue }
+            if app_plugin_exec_result(mut st, host, res, now_ns) { continue }
             if app_lp_gh_token_result(mut st, mut vs, host, res, now_ns) { continue }
             if app_gif_result(mut st, host, res, now_ns) { continue }
             if app_speedtest_result(mut st, res, now_ns) { continue }

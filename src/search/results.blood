@@ -46,6 +46,7 @@ pub struct DisplayRow {
     pub copy_text: str
     /// What an inline answer came from (`180 °C`, `20% off 150`); Root draws the row as `from → title`.
     pub answer_from: str = ""
+    pub answer_arrow: bool = false
     pub uri_key: str = ""
     pub hl_mask64: u64 = 0
     pub rank_key: u64 = 0

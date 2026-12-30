@@ -181,6 +181,10 @@ priv fn ext_apply_v2_caps_kv(
         seen.v2_caps.push((line, key.clone()))
         if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { grants.open_schemes = xs }
         true
+    } else if key == "exec_allow" {
+        seen.v2_caps.push((line, key.clone()))
+        if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { grants.exec_allow = xs }
+        true
     } else if key == "selection" {
         seen.v2_caps.push((line, key.clone()))
         if ext_expect_bool(val, line, key, mut diags) is .Some(b) { grants.selection = b }

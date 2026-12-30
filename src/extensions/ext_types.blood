@@ -53,6 +53,19 @@ pub struct ExtCapabilities {
     pub sensitive: bool = false
 }
 
+@derive(Eq, Copy)
+pub enum ExtAnswerFormat {
+    Text,
+    Tsv,
+    Json,
+}
+
+@derive(Eq, Copy)
+pub enum ExtWorkerMode {
+    Spawn,
+    Stdio,
+}
+
 pub struct ExtCommandSpec {
     pub name: str = ""
     pub line: u32 = 1
@@ -72,6 +85,11 @@ pub struct ExtCommandSpec {
     pub cwd: str = ""
     pub wasm_no_view: bool = false
     pub wasm_inline: bool = false
+    pub answer_mode: bool = false
+    pub override_calc: bool = false
+    pub debounce_ms: u32 = 80
+    pub answer_format: ExtAnswerFormat = ExtAnswerFormat.Text
+    pub worker_mode: ExtWorkerMode = ExtWorkerMode.Spawn
     pub legacy_ids: Vec<str> = []
     pub args: Vec<ExtArgSpec> = []
 }

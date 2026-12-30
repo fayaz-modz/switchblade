@@ -100,6 +100,45 @@ arg = "Search query"
   app passes code-signature and quarantine verification, even when the pack only opens URLs. The same
   check applies to any app-shipped manifest with `argv`, `applescript` or `prompt` commands.
 
+## Answer providers
+
+A `schema = 1` command with `mode = "answer"` runs an `argv` program while you type in Root search
+and renders its output in the native centered **Answer** card (no WebAssembly or local HTTP server
+needed). It stays hidden as a static Root row.
+
+```toml
+schema = 1
+slug = "qalculate-answer"
+title = "Qalculate"
+icon = "equal"
+tint = "teal"
+
+[capabilities]
+exec = true
+
+[[commands]]
+name = "answer"
+title = "Qalculate"
+mode = "answer"
+override_calc = true        # replace built-in Calculator and Convert rows when this returns an answer
+debounce_ms = 60            # 0..=2000 (default 80)
+format = "json"             # "text" | "tsv" | "json" (default "text")
+worker = "stdio"            # "spawn" (per query) | "stdio" (persistent line worker)
+argv = ["qalc-worker"]
+```
+
+- **Formats:**
+  - `text`: first stdout line becomes the value (an empty line or exact query echo skips the card).
+  - `tsv`: `<value>\t<subtitle>\t<from>\t<equal|arrow>\t<copy_text>` (columns after `<value>` are optional).
+  - `json`: `{"from":"…","value":"…","subtitle":"…","op":"equal|arrow","copy":"…","replace":true}` (or `{"skip":true}`).
+- **Workers:** `worker = "spawn"` expands `{arg}` / `{query}` directly in `argv` with zero shell
+  splitting. `worker = "stdio"` keeps up to 4 persistent child processes alive on stdin/stdout (one
+  request line in, one response line out: `{"id":N,"query":"…","mode":"answer"}` for `format = "json"`,
+  raw query text for `text`/`tsv`). Each request has a 1.5 s deadline; stuck or exited workers are
+  aborted and cleaned up by process group.
+- **Actions:** `Return` copies `copy_text` (or `value`); `⌘K` offers **Copy Result**, **Paste Result**,
+  and **Copy Expression = Result**.
+
 ## AI commands
 
 A `prompt` target sends text to the OpenCode server Ask AI uses. To add a personal command,

@@ -3,6 +3,8 @@ namespace plugin.host
 
 priv const DEFAULT_HTTP_TIMEOUT_MS: u32 = 15_000
 priv const MAX_HTTP_TIMEOUT_MS: u32 = 120_000
+priv const DEFAULT_EXEC_TIMEOUT_MS: u32 = 5_000
+priv const MAX_EXEC_TIMEOUT_MS: u32 = 15_000
 
 priv fn err_reply(kind: plugin.ErrorKind, detail: str) -> plugin.HostReply {
     .Err(plugin.Error { kind: kind, detail: detail.clone() })
@@ -38,6 +40,55 @@ priv fn remove_in_flight_http(mut inst: PluginInstance, raw_id: u64) -> bool {
         inst.in_flight_http = move kept
     }
     removed
+}
+
+priv fn remove_in_flight_exec(mut inst: PluginInstance, raw_id: u64) -> bool {
+    let kept: Vec<u64> = Vec.with_capacity<u64>(inst.in_flight_exec.len())
+    let removed: bool = false
+    for i in 0..inst.in_flight_exec.len() {
+        let current: u64 = inst.in_flight_exec[i]
+        if current == raw_id {
+            removed = true
+        } else {
+            kept.push(current)
+        }
+    }
+    if removed {
+        inst.in_flight_exec = move kept
+    }
+    removed
+}
+
+priv fn dispatch_exec_run(
+    mut inst: PluginInstance,
+    request: plugin.ExecRequest,
+    mut outcome: TurnOutcome,
+) -> plugin.HostReply {
+    if request.argv.is_empty() {
+        return err_reply(.InvalidInput, "exec argv must not be empty")
+    }
+    if !plugin.exec_bin_allowed(request.argv[0], inst.grants.exec_allow) {
+        return err_reply(.Denied, "executable is not in plugin exec_allow allowlist")
+    }
+    if inst.in_flight_exec.len() >= plugin.MAX_EXEC_IN_FLIGHT {
+        return err_reply(.RateLimited, "too many in-flight exec requests (max 4)")
+    }
+    let req_id = allocate_req_id(mut inst)
+    inst.in_flight_exec.push(req_id.raw)
+    let timeout_ms: u32 = if request.timeout_ms == 0 {
+        DEFAULT_EXEC_TIMEOUT_MS
+    } else if request.timeout_ms > MAX_EXEC_TIMEOUT_MS {
+        MAX_EXEC_TIMEOUT_MS
+    } else {
+        request.timeout_ms
+    }
+    outcome.effects.push(.ExecRun(OutboundExec {
+        req_id: req_id,
+        argv: request.argv.clone(),
+        stdin: request.stdin.clone(),
+        timeout_ms: timeout_ms,
+    }))
+    .Req(req_id)
 }
 
 priv fn http_method_allowed(method: str) -> bool {
@@ -165,6 +216,13 @@ priv fn dispatch_host_call(
         .HttpCancel(req_id) => {
             if remove_in_flight_http(mut inst, req_id.raw) {
                 outcome.effects.push(.HttpCancel(req_id))
+            }
+            .Ok
+        },
+        .ExecRun(request) => dispatch_exec_run(mut inst, request, mut outcome),
+        .ExecCancel(req_id) => {
+            if remove_in_flight_exec(mut inst, req_id.raw) {
+                outcome.effects.push(.ExecCancel(req_id))
             }
             .Ok
         },

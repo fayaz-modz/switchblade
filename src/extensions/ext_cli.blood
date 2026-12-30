@@ -234,6 +234,12 @@ priv fn ext_format_permissions(m: ExtManifest) -> str {
             ext_push_joined(mut buf, g.open_schemes)
             buf.push_byte('\n')
         }
+        if g.exec_allow.len() > 0 {
+            any_cap = true
+            buf.push_str("  - exec: ")
+            ext_push_joined(mut buf, g.exec_allow)
+            buf.push_byte('\n')
+        }
         if g.selection { any_cap = true; buf.push_str("  - selection: read selected text on launch\n") }
         if g.sensitive { any_cap = true; buf.push_str("  - sensitive: omit from history and frecency\n") }
         if m.hooks.any() {

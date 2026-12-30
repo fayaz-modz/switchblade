@@ -4,6 +4,7 @@ namespace plugin
 pub const PLUGIN_ABI_VERSION: u32 = 1
 pub const MAX_PAYLOAD_BYTES: u64 = 4_194_304
 pub const MAX_HTTP_IN_FLIGHT: u64 = 16
+pub const MAX_EXEC_IN_FLIGHT: u64 = 4
 pub const MAX_STORE_BYTES: u64 = 4_194_304
 pub const MAX_RANDOM_BYTES: u32 = 4096
 pub const MIN_TIMER_MS: u32 = 16
@@ -41,6 +42,8 @@ pub const OP_LOG_WRITE: u32 = 70
 pub const OP_SECRET_GET: u32 = 80
 pub const OP_SECRET_SET: u32 = 81
 pub const OP_SECRET_DELETE: u32 = 82
+pub const OP_EXEC_RUN: u32 = 90
+pub const OP_EXEC_CANCEL: u32 = 91
 
 @derive(Eq, Copy)
 pub struct ReqId {
@@ -87,6 +90,7 @@ pub struct Grants {
     pub secrets: bool = false
     pub notify: bool = false
     pub open_schemes: Vec<str> = []
+    pub exec_allow: Vec<str> = []
     pub selection: bool = false
     pub sensitive: bool = false
     pub memory_mb: u32 = 16
@@ -210,6 +214,23 @@ pub struct HttpResponse {
     pub streamed: bool = false
 }
 
+/// Direct-argv subprocess request gated by `[capabilities].exec_allow`.
+@derive(Eq)
+pub struct ExecRequest {
+    pub argv: Vec<str> = []
+    pub stdin: Vec<u8> = []
+    pub timeout_ms: u32 = 5_000
+}
+
+/// Result of a completed `ExecRequest`.
+@derive(Eq)
+pub struct ExecOutput {
+    pub exit_code: i32 = 0
+    pub stdout: Vec<u8> = []
+    pub stderr: Vec<u8> = []
+    pub timed_out: bool = false
+}
+
 @derive(Eq)
 pub struct Clip {
     pub text: str = ""
@@ -265,6 +286,7 @@ pub enum Event {
     HttpHead { id: ReqId, status: u16, headers: Vec<Header> }
     Chunk { id: ReqId, bytes: Vec<u8> }
     HttpDone { id: ReqId, result: Result<HttpResponse, Error> }
+    ExecDone { id: ReqId, result: Result<ExecOutput, Error> }
     PasteDone { id: ReqId, result: Result<(), Error> }
     Refresh { reason: RefreshReason }
     SettingsChanged { settings: Vec<SettingEntry> }
@@ -423,11 +445,24 @@ pub struct FormView {
     pub actions: Vec<Action> = []
 }
 
+/// Native Root Answer card rendered by the host's centered `from OP value` preview.
+@derive(Eq)
+pub struct AnswerCard {
+    pub from: str = ""
+    pub value: str = ""
+    pub subtitle: str = ""
+    pub op: str = "equal"
+    pub copy_text: str = ""
+    pub replace_builtin: bool = false
+    pub actions: Vec<Action> = []
+}
+
 @derive(Eq)
 pub struct InlineView {
     pub items: Vec<ListItem> = []
     pub loading: bool = false
     pub fallback_only: bool = false
+    pub answer: Option<AnswerCard> = .None
 }
 
 @derive(Eq)
@@ -479,6 +514,8 @@ pub enum HostCall {
     SecretGet { key: str }
     SecretSet { key: str, value: str }
     SecretDelete { key: str }
+    ExecRun(ExecRequest)
+    ExecCancel(ReqId)
 }
 
 /// Return the numeric opcode corresponding to a `HostCall`.
@@ -508,6 +545,8 @@ pub fn host_call_op(call: HostCall) -> u32 {
         .SecretGet { .. } => OP_SECRET_GET,
         .SecretSet { .. } => OP_SECRET_SET,
         .SecretDelete { .. } => OP_SECRET_DELETE,
+        .ExecRun(_) => OP_EXEC_RUN,
+        .ExecCancel(_) => OP_EXEC_CANCEL,
     }
 }
 

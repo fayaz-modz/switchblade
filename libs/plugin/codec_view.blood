@@ -421,6 +421,39 @@ priv fn decode_form_view(c: Cbor) -> Result<FormView, str> {
     })
 }
 
+priv fn answer_card_to_cbor(a: AnswerCard) -> Cbor {
+    let m: Vec<(str, Cbor)> = []
+    push_kv(mut m, "f", .Text(a.from.clone()))
+    push_kv(mut m, "v", .Text(a.value.clone()))
+    push_str_if(mut m, "s", a.subtitle)
+    push_str_unless(mut m, "op", a.op, "equal")
+    push_str_if(mut m, "cp", a.copy_text)
+    push_bool_if(mut m, "rb", a.replace_builtin)
+    if !a.actions.is_empty() { push_kv(mut m, "a", actions_to_cbor(a.actions)) }
+    .Map(move m)
+}
+
+priv fn opt_answer_card_from_cbor(c: Cbor) -> Result<Option<AnswerCard>, str> {
+    match c.get("an") {
+        .None => .Ok(.None),
+        .Some(node) => match node {
+            .Null => .Ok(.None),
+            _ => {
+                expect_map(node)?
+                .Ok(.Some(AnswerCard {
+                    from: req_str(node, "f")?,
+                    value: req_str(node, "v")?,
+                    subtitle: opt_str_or(node, "s", "")?,
+                    op: opt_str_or(node, "op", "equal")?,
+                    copy_text: opt_str_or(node, "cp", "")?,
+                    replace_builtin: opt_bool_or(node, "rb", false)?,
+                    actions: actions_from_cbor(node, "a")?,
+                }))
+            },
+        },
+    }
+}
+
 /// Encode a `View` to canonical CBOR bytes.
 pub fn encode_view(view: View) -> Vec<u8> {
     let m: Vec<(str, Cbor)> = []
@@ -447,6 +480,7 @@ pub fn encode_view(view: View) -> Vec<u8> {
             if !v.items.is_empty() { push_kv(mut m, "it", list_items_to_cbor(v.items)) }
             push_bool_if(mut m, "ld", v.loading)
             push_bool_if(mut m, "fb", v.fallback_only)
+            if v.answer is .Some(a) { push_kv(mut m, "an", answer_card_to_cbor(a)) }
         },
         .Widget(v) => {
             push_kv(mut m, "t", .Text("widget"))
@@ -479,6 +513,7 @@ pub fn decode_view(data: [u8]) -> Result<View, str> {
             items: list_items_from_cbor(c, "it")?,
             loading: opt_bool_or(c, "ld", false)?,
             fallback_only: opt_bool_or(c, "fb", false)?,
+            answer: opt_answer_card_from_cbor(c)?,
         }))
     }
     if tag == "widget" {
@@ -711,6 +746,18 @@ priv fn sanitize_view_inner(view: View, check_hosts: bool, allowlist: Vec<str>) 
             items: sanitize_list_items(v.items, check_hosts, allowlist),
             loading: v.loading,
             fallback_only: v.fallback_only,
+            answer: match v.answer {
+                .Some(a) => .Some(AnswerCard {
+                    from: sanitize_text(a.from, false),
+                    value: sanitize_text(a.value, false),
+                    subtitle: sanitize_text(a.subtitle, false),
+                    op: sanitize_text(a.op, false),
+                    copy_text: sanitize_text(a.copy_text, false),
+                    replace_builtin: a.replace_builtin,
+                    actions: sanitize_actions(a.actions),
+                }),
+                .None => .None,
+            },
         }),
         .Widget(v) => .Widget(WidgetCard {
             title: sanitize_text(v.title, false),

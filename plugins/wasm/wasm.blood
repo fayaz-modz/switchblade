@@ -327,6 +327,16 @@ pub layer HostBudget: plugin.Budget needs { HostAbi } {
     }
 }
 
+/// Host-backed `plugin.Exec` layer.
+pub layer HostExec: plugin.Exec needs { HostAbi } {
+    fn run(request: plugin.ExecRequest) -> plugin.ReqId fails { plugin.Error } {
+        expect_req(call(.ExecRun(request.clone())))?
+    }
+    fn cancel(id: plugin.ReqId) {
+        let _ = call(.ExecCancel(id))
+    }
+}
+
 /// Complete set of host-backed layers provided to a plugin turn.
 pub layer Live = {
     HostRandom,
@@ -340,4 +350,5 @@ pub layer Live = {
     HostShell,
     HostTimer,
     HostBudget,
+    HostExec,
 }

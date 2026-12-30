@@ -201,7 +201,7 @@ priv fn plugin_hook_drain_outcome(
             .StoreDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, inst, false)
             .SecretsDirty => plugin_persist_kv(mut st, ctx.slug, ctx.instance_id, inst, true)
             .YieldRequested => want_yield = true
-            .ClipWrite { .. } | .ClipPaste { .. } | .OpenUrl { .. } | .ClosePanel => ()
+            .ClipWrite { .. } | .ClipPaste { .. } | .OpenUrl { .. } | .ClosePanel | .ExecRun(_) | .ExecCancel(_) => ()
         }
     }
     for ev in outcome.pending_events {

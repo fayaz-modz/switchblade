@@ -1,0 +1,216 @@
+/// Pure-Blood cross-platform persistent stdio line-worker pool for `mode = "answer"`
+/// (`worker = "stdio"`), built on `std.sys.spawn_io` with zero OS-specific C code.
+namespace switchblade
+
+priv const ANS_WORKER_MAX: u64 = 4
+priv const ANS_WORKER_TIMEOUT_NS: u64 = 1_500_000_000
+priv const ANS_WORKER_LINE_MAX: u64 = 32_768
+priv const ANS_WORKER_READ_CAP: u64 = 4_096
+
+pub struct AnswerWorker {
+    pub key: str
+    pub child: std.sys.IoChild
+    pub line_buf: Vec<u8>
+    pub busy: bool
+    pub active_idx: u64
+    pub active_seq: u64
+    pub deadline_ns: u64
+}
+
+priv fn answer_worker_key(argv: Vec<str>, cwd: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str(cwd)
+    out.push_byte('\x1e')
+    for i: u64 in 0..argv.len() {
+        if i > 0 { out.push_byte('\x1f') }
+        out.push_str(argv[i])
+    }
+    bytes_into_str(out)
+}
+
+priv fn answer_worker_find(workers: Vec<AnswerWorker>, key: str) -> Option<u64> {
+    for i: u64 in 0..workers.len() {
+        if workers[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn answer_worker_drop_at(mut workers: Vec<AnswerWorker>, idx: u64) needs { std.sys.Process } {
+    if idx >= workers.len() { return () }
+    let old = std.mem.replace(mut workers, [])
+    let pos: u64 = 0
+    for w in move old {
+        if pos == idx {
+            std.sys.IoChild.abort(move w.child)
+        } else {
+            workers.push(move w)
+        }
+        pos = pos + 1
+    }
+}
+
+priv fn answer_worker_spawn(argv: Vec<str>, cwd: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if argv.len() == 0 || argv[0].len() == 0 { return .None }
+    let args: Vec<str> = []
+    for i: u64 in 1..argv.len() { args.push(argv[i].clone()) }
+    let cmd = std.sys.Command {
+        program: argv[0].clone(),
+        args,
+        cwd: cwd.clone(),
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+    }
+    (try std.sys.spawn_io(cmd, opts)).ok()
+}
+
+priv fn answer_worker_send(
+    mut workers: Vec<AnswerWorker>,
+    req: AnswerWorkerReq,
+    now_ns: u64,
+) needs { std.sys.Process } {
+    if req.argv.len() == 0 { return () }
+    let key = answer_worker_key(req.argv, req.cwd)
+    let slot_opt = answer_worker_find(workers, key)
+    let slot: u64 = match slot_opt {
+        .Some(i) => i
+        .None => {
+            if workers.len() >= ANS_WORKER_MAX {
+                answer_worker_drop_at(mut workers, 0)
+            }
+            let .Some(child) = answer_worker_spawn(req.argv, req.cwd) else { return () }
+            workers.push(AnswerWorker {
+                key: key.clone(),
+                child: move child,
+                line_buf: [],
+                busy: false,
+                active_idx: 0,
+                active_seq: 0,
+                deadline_ns: 0,
+            })
+            workers.len() - 1
+        }
+    }
+    let payload = std.bytes.of_str(req.req_line)
+    let wrote_ok: bool = try {
+        std.sys.IoChild.write_all(mut workers[slot].child, payload.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote_ok {
+        answer_worker_drop_at(mut workers, slot)
+        let .Some(child) = answer_worker_spawn(req.argv, req.cwd) else { return () }
+        let retry_ok: bool = try {
+            std.sys.IoChild.write_all(mut child, payload.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !retry_ok {
+            std.sys.IoChild.abort(move child)
+            return ()
+        }
+        workers.push(AnswerWorker {
+            key,
+            child: move child,
+            line_buf: [],
+            busy: true,
+            active_idx: req.idx,
+            active_seq: req.seq,
+            deadline_ns: now_ns + ANS_WORKER_TIMEOUT_NS,
+        })
+        return ()
+    }
+    workers[slot].busy = true
+    workers[slot].active_idx = req.idx
+    workers[slot].active_seq = req.seq
+    workers[slot].deadline_ns = now_ns + ANS_WORKER_TIMEOUT_NS
+}
+
+/// Dispatch queued stdio Answer worker requests and non-blockingly drain completed lines.
+priv fn app_answer_workers_tick(
+    mut workers: Vec<AnswerWorker>,
+    mut st: LauncherState,
+    host: HostHandle,
+    now_ns: u64,
+) needs { AppServices, std.sys.Process, std.sys.Clock } {
+    if !st.is_live() {
+        st.live.plugin_root.answer_worker_reqs.clear()
+        st.live.plugin_root.answer_worker_busy = false
+        return ()
+    }
+    if st.live.plugin_root.answer_worker_reqs.len() > 0 {
+        let reqs = std.mem.replace(mut st.live.plugin_root.answer_worker_reqs, [])
+        for r in reqs {
+            answer_worker_send(mut workers, r, now_ns)
+        }
+    }
+    let any_busy = false
+    let i: u64 = 0
+    while i < workers.len() {
+        if !workers[i].busy {
+            i = i + 1
+            continue
+        }
+        if now_ns >= workers[i].deadline_ns {
+            answer_worker_drop_at(mut workers, i)
+            continue
+        }
+        let chunk = std.bytes.Bytes.with_capacity(ANS_WORKER_READ_CAP)
+        let n_res: Result<u64, std.sys.IoError> = try {
+            .Ok(std.sys.IoChild.read_stdout_within(mut workers[i].child, mut chunk, 0)?)
+        } catch {
+            err => .Err(err)
+        }
+        match n_res {
+            .Ok(n) => {
+                if n == 0 {
+                    answer_worker_drop_at(mut workers, i)
+                    continue
+                }
+                let got_line = for k: u64 in 0..n {
+                    let b = chunk.view_of()[k]
+                    if b == '\n' {
+                        let raw_line = std.mem.replace(mut workers[i].line_buf, [])
+                        let line = (try std.text.from_utf8(raw_line)).ok() ?? ""
+                        let aidx = workers[i].active_idx
+                        let aseq = workers[i].active_seq
+                        workers[i].busy = false
+                        workers[i].deadline_ns = 0
+                        app_answer_worker_deliver(mut st, host, aidx, aseq, line)
+                        break true
+                    } else if b != '\r' && workers[i].line_buf.len() < ANS_WORKER_LINE_MAX {
+                        workers[i].line_buf.push(b)
+                    }
+                } else { false }
+                if !got_line { any_busy = true }
+                i = i + 1
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if kind is std.sys.IoKind.TimedOut || kind is std.sys.IoKind.WouldBlock {
+                    any_busy = true
+                    i = i + 1
+                } else {
+                    answer_worker_drop_at(mut workers, i)
+                }
+            }
+        }
+    }
+    st.live.plugin_root.answer_worker_busy = any_busy
+}
+
+/// Abort and reap every live persistent stdio worker before exit.
+priv fn app_answer_workers_close(move workers: Vec<AnswerWorker>) needs { std.sys.Process } {
+    for w in move workers {
+        std.sys.IoChild.abort(move w.child)
+    }
+}

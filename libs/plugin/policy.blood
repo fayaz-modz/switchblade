@@ -503,3 +503,34 @@ pub fn header_is_reserved(name: str) -> bool {
         || lower == "transfer-encoding"
         || lower == "connection"
 }
+
+/// True when `bin` matches an allowlisted executable entry (exact string, or basename match when the entry has no path separator).
+pub fn exec_bin_allowed(bin: str, allowlist: Vec<str>) -> bool {
+    if bin.is_empty() || allowlist.is_empty() { return false }
+    if bin == "." || bin == ".." { return false }
+    for i in 0..bin.len() {
+        let b: u8 = bin.byte(i)
+        if b < ' ' || b == ASCII_DEL { return false }
+    }
+    for i in 0..allowlist.len() {
+        let entry: str = allowlist[i]
+        if entry.is_empty() { continue }
+        if bin == entry { return true }
+        let has_sep: bool = for j in 0..entry.len() {
+            if entry.byte(j) == '/' || entry.byte(j) == '\\' {
+                break true
+            }
+        } else { false }
+        if !has_sep {
+            let start: u64 = 0
+            for j in 0..bin.len() {
+                let b: u8 = bin.byte(j)
+                if b == '/' || b == '\\' { start = j + 1 }
+            }
+            if start < bin.len() && bin[start..bin.len()] == entry {
+                return true
+            }
+        }
+    }
+    false
+}

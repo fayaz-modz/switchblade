@@ -48,6 +48,7 @@ priv fn ext_mode_parse(raw: str) -> Option<ScriptMode> {
     else if low == "full_output" || low == "fulloutput" || low == "full" { .Some(ScriptMode.FullOutput) }
     else if low == "paste" { .Some(ScriptMode.Paste) }
     else if low == "result" || low == "view" { .Some(ScriptMode.FullOutput) }
+    else if low == "answer" { .Some(ScriptMode.Compact) }
     else { .None }
 }
 
@@ -150,9 +151,10 @@ priv fn ext_apply_cmd_kv(mut cmd: ExtCommandSpec, key: str, val: TomlVal, line: 
                 .Some(m) => {
                     cmd.mode = m
                     cmd.wasm_no_view = low == "no-view" || low == "noview"
-                    cmd.wasm_inline = low == "inline"
+                    cmd.wasm_inline = low == "inline" || low == "answer"
+                    cmd.answer_mode = low == "answer"
                 }
-                .None => ext_push_err(mut diags, line, "ext.manifest.invalid_mode", "unsupported mode '$s' (expected compact|silent|full_output|paste|result|view|no-view|inline)")
+                .None => ext_push_err(mut diags, line, "ext.manifest.invalid_mode", "unsupported mode '$s' (expected compact|silent|full_output|paste|result|view|no-view|inline|answer)")
             }
         }
     } else if key == "url" || key == "open" {
@@ -182,6 +184,35 @@ priv fn ext_apply_cmd_kv(mut cmd: ExtCommandSpec, key: str, val: TomlVal, line: 
         }
     } else if key == "cwd" {
         if ext_expect_str(val, line, key, mut diags) is .Some(s) { cmd.cwd = std.text.trim(s) }
+    } else if key == "override_calc" {
+        if ext_expect_bool(val, line, key, mut diags) is .Some(b) { cmd.override_calc = b }
+    } else if key == "debounce_ms" {
+        match val {
+            TomlVal.Int { v } => {
+                if v > 2000 {
+                    ext_push_err(mut diags, line, "ext.manifest.invalid_debounce", "debounce_ms = $v out of range (expected 0..=2000)")
+                } else {
+                    cmd.debounce_ms = v.to_u32()
+                }
+            }
+            TomlVal.Invalid => ()
+            _ => ext_push_err(mut diags, line, "ext.manifest.type_mismatch", "'debounce_ms' must be an integer")
+        }
+    } else if key == "format" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            let low = std.text.lower(std.text.trim(s))
+            if low == "text" { cmd.answer_format = ExtAnswerFormat.Text }
+            else if low == "tsv" { cmd.answer_format = ExtAnswerFormat.Tsv }
+            else if low == "json" { cmd.answer_format = ExtAnswerFormat.Json }
+            else { ext_push_err(mut diags, line, "ext.manifest.invalid_format", "invalid format '$s' (expected text|tsv|json)") }
+        }
+    } else if key == "worker" {
+        if ext_expect_str(val, line, key, mut diags) is .Some(s) {
+            let low = std.text.lower(std.text.trim(s))
+            if low == "spawn" { cmd.worker_mode = ExtWorkerMode.Spawn }
+            else if low == "stdio" { cmd.worker_mode = ExtWorkerMode.Stdio }
+            else { ext_push_err(mut diags, line, "ext.manifest.invalid_worker", "invalid worker '$s' (expected spawn|stdio)") }
+        }
     } else if key == "legacy_ids" {
         if ext_expect_str_list(val, line, key, mut diags) is .Some(xs) { cmd.legacy_ids = xs }
     } else if key == "arg" || key == "argument" {
@@ -511,6 +542,9 @@ priv fn ext_validate_manifest(mut m: ExtManifest, mut diags: Vec<ExtDiagnostic>)
             + (if c.prompt.len() > 0 { 1 } else { 0 })
         if c.wasm_no_view && !(targets == 0 && is_wasm_pack) {
             ext_push_err(mut diags, ln, "ext.manifest.invalid_mode", "command '${c.name}' uses mode = no-view, which only applies to WASM commands")
+        }
+        if c.answer_mode && c.argv.len() == 0 && !(targets == 0 && is_wasm_pack) {
+            ext_push_err(mut diags, ln, "ext.manifest.invalid_mode", "command '${c.name}' uses mode = answer, which requires argv = [...] or a WASM plugin")
         }
         if targets == 0 {
             if !is_wasm_pack {

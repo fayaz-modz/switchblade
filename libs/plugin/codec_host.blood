@@ -154,6 +154,14 @@ pub fn encode_host_call(call: HostCall) -> Vec<u8> {
             push_kv(mut m, "v", .Text(value.clone()))
         },
         .SecretDelete { key } => push_kv(mut m, "k", .Text(key.clone())),
+        .ExecRun(req) => {
+            let av: Vec<Cbor> = Vec.with_capacity<Cbor>(req.argv.len())
+            for i in 0..req.argv.len() { av.push(.Text(req.argv[i].clone())) }
+            push_kv(mut m, "a", .Array(move av))
+            push_bytes_if(mut m, "in", req.stdin)
+            if req.timeout_ms != 5_000 { push_kv(mut m, "to", .Uint(req.timeout_ms.to_u64())) }
+        },
+        .ExecCancel(id) => push_kv(mut m, "i", .Uint(id.raw)),
     }
     cbor_encode(.Map(move m))
 }
@@ -239,6 +247,22 @@ pub fn decode_host_call(op: u32, data: [u8]) -> Result<HostCall, str> {
         return .Ok(.SecretSet { key: req_str(c, "k")?, value: req_str(c, "v")? })
     }
     if op == OP_SECRET_DELETE { return .Ok(.SecretDelete { key: req_str(c, "k")? }) }
+    if op == OP_EXEC_RUN {
+        let items = opt_array(c, "a")?
+        let argv: Vec<str> = Vec.with_capacity<str>(items.len())
+        for i in 0..items.len() {
+            match items[i].as_str() {
+                .Some(s) => argv.push(move s),
+                .None => return .Err("expected text element in exec argv"),
+            }
+        }
+        return .Ok(.ExecRun(ExecRequest {
+            argv: move argv,
+            stdin: opt_bytes_or_empty(c, "in")?,
+            timeout_ms: opt_u32_or(c, "to", 5_000)?,
+        }))
+    }
+    if op == OP_EXEC_CANCEL { return .Ok(.ExecCancel(ReqId { raw: req_u64(c, "i")? })) }
     .Err("unknown host call opcode: $op")
 }
 

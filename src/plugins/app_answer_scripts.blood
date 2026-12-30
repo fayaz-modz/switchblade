@@ -1,0 +1,350 @@
+/// Live direct-`argv` Answer Card providers (`mode = "answer"`, `worker = "spawn"|"stdio"`)
+/// and async completion routing for WASM `plugin.Exec` (`pexec:<instance_id>:<req_id>`).
+namespace switchblade
+
+priv const ANS_TAG_PREFIX: str = "ans:"
+priv const PEXEC_TAG_PREFIX: str = "pexec:"
+priv const ANS_MAX_PROVIDERS: u64 = 4
+priv const ANS_DEFAULT_DEBOUNCE_NS: u64 = 80_000_000
+
+priv fn ans_json_str(obj: std.json.Value, want: str) -> str {
+    match json_get(obj, want) {
+        .Some(std.json.Value.Str { value: s }) => s.clone()
+        _ => ""
+    }
+}
+
+priv fn ans_json_bool(obj: std.json.Value, want: str) -> bool {
+    match json_get(obj, want) {
+        .Some(std.json.Value.Bool { value: b }) => b
+        _ => false
+    }
+}
+
+priv fn ans_parse_output(ap: AnswerScriptProvider, query: str, raw_out: str) -> Option<plugin.AnswerCard> {
+    let trimmed = std.text.trim(raw_out)
+    if trimmed.len() == 0 { return .None }
+    match ap.answer_format {
+        ExtAnswerFormat.Text => {
+            let line = script_first_line(trimmed)
+            if line.len() == 0 || line == query { return .None }
+            .Some(plugin.AnswerCard {
+                from: query.clone(),
+                value: line.clone(),
+                subtitle: "",
+                op: "equal",
+                copy_text: line,
+                replace_builtin: ap.override_calc,
+            })
+        }
+        ExtAnswerFormat.Tsv => {
+            let line = script_first_line(trimmed)
+            if line.len() == 0 { return .None }
+            let parts = std.text.split(line, "\t")
+            let val = if parts.len() > 0 { std.text.trim(parts[0]) } else { "" }
+            if val.len() == 0 { return .None }
+            let sub = if parts.len() > 1 { std.text.trim(parts[1]) } else { "" }
+            let from = if parts.len() > 2 && std.text.trim(parts[2]).len() > 0 { std.text.trim(parts[2]) } else { query.clone() }
+            let op = if parts.len() > 3 && std.text.trim(parts[3]) == "arrow" { "arrow" } else { "equal" }
+            let copy = if parts.len() > 4 && std.text.trim(parts[4]).len() > 0 { std.text.trim(parts[4]) } else { val.clone() }
+            .Some(plugin.AnswerCard {
+                from: plugin.sanitize_text(from, false),
+                value: plugin.sanitize_text(val, false),
+                subtitle: plugin.sanitize_text(sub, false),
+                op,
+                copy_text: plugin.sanitize_text(copy, false),
+                replace_builtin: ap.override_calc,
+            })
+        }
+        ExtAnswerFormat.Json => {
+            let .Some(obj) = json_parse(trimmed) else { return .None }
+            if !(obj is std.json.Value.Object { .. }) { return .None }
+            if ans_json_bool(obj, "skip") { return .None }
+            let val = ans_json_str(obj, "value")
+            if val.len() == 0 { return .None }
+            let from_raw = ans_json_str(obj, "from")
+            let from = if from_raw.len() > 0 { from_raw } else { query.clone() }
+            let sub = ans_json_str(obj, "subtitle")
+            let op_raw = ans_json_str(obj, "op")
+            let op = if op_raw == "arrow" { "arrow" } else { "equal" }
+            let copy_raw = ans_json_str(obj, "copy")
+            let copy = if copy_raw.len() > 0 { copy_raw } else { val.clone() }
+            let replace = ap.override_calc || ans_json_bool(obj, "replace")
+            .Some(plugin.AnswerCard {
+                from: plugin.sanitize_text(from, false),
+                value: plugin.sanitize_text(val, false),
+                subtitle: plugin.sanitize_text(sub, false),
+                op,
+                copy_text: plugin.sanitize_text(copy, false),
+                replace_builtin: replace,
+            })
+        }
+    }
+}
+
+priv fn ans_has_enabled(exts: ExtRegistry, overrides: OverrideStore) -> bool {
+    for cmd in exts.items {
+        if !cmd.answer_mode { continue }
+        if !(cmd.exec is ExtExec.Argv { .. }) { continue }
+        if !OverrideStore.ext_allows(overrides, cmd.uri_key) { continue }
+        return true
+    }
+    false
+}
+
+priv fn ans_min_debounce_ns(exts: ExtRegistry, overrides: OverrideStore) -> u64 {
+    let best: u64 = ANS_DEFAULT_DEBOUNCE_NS
+    let found = false
+    for cmd in exts.items {
+        if !cmd.answer_mode || !(cmd.exec is ExtExec.Argv { .. }) { continue }
+        if !OverrideStore.ext_allows(overrides, cmd.uri_key) { continue }
+        let d = cmd.debounce_ms.to_u64() * 1_000_000
+        if !found || d < best {
+            best = d
+            found = true
+        }
+    }
+    if found { best } else { ANS_DEFAULT_DEBOUNCE_NS }
+}
+
+priv fn app_answer_prepare(mut st: LauncherState, now_ns: u64) {
+    if std.text.trim(st.query).len() == 0 {
+        st.live.plugin_root.answer_pending_query = ""
+        st.live.plugin_root.answer_due_ns = 0
+        for i: u64 in 0..st.live.plugin_root.answer_providers.len() {
+            st.live.plugin_root.answer_providers[i].answer = .None
+            st.live.plugin_root.answer_providers[i].last_query = ""
+            st.live.plugin_root.answer_providers[i].active_seq = 0
+        }
+        return ()
+    }
+    if st.query != st.live.plugin_root.answer_pending_query {
+        if ans_has_enabled(st.catalog.exts, st.overrides) {
+            st.live.plugin_root.answer_pending_query = st.query.clone()
+            st.live.plugin_root.answer_due_ns = now_ns + ans_min_debounce_ns(st.catalog.exts, st.overrides)
+        } else {
+            st.live.plugin_root.answer_pending_query = ""
+            st.live.plugin_root.answer_due_ns = 0
+        }
+    }
+}
+
+priv fn app_answer_on_hide(mut st: LauncherState) {
+    st.live.plugin_root.answer_due_ns = 0
+    st.live.plugin_root.answer_pending_query = ""
+    for i: u64 in 0..st.live.plugin_root.answer_providers.len() {
+        st.live.plugin_root.answer_providers[i].answer = .None
+        st.live.plugin_root.answer_providers[i].last_query = ""
+        st.live.plugin_root.answer_providers[i].active_seq = 0
+    }
+}
+
+priv fn app_answer_sync_providers(mut st: LauncherState) {
+    let old = std.mem.replace(mut st.live.plugin_root.answer_providers, [])
+    let next: Vec<AnswerScriptProvider> = []
+    for cmd in st.catalog.exts.items {
+        if next.len() >= ANS_MAX_PROVIDERS { break () }
+        if !cmd.answer_mode { continue }
+        let argv = match cmd.exec {
+            ExtExec.Argv { argv } => argv.clone()
+            _ => continue
+        }
+        if argv.len() == 0 || !OverrideStore.ext_allows(st.overrides, cmd.uri_key) { continue }
+        let pi = cmd.pack_id.to_u64()
+        let slug = if pi < st.catalog.exts.packs.len() { st.catalog.exts.packs[pi].slug.clone() } else { "" }
+        let reused: Option<AnswerScriptProvider> = .None
+        for i: u64 in 0..old.len() {
+            if old[i].uri_key == cmd.uri_key && old[i].argv == argv {
+                reused = .Some(std.mem.replace(mut old[i], AnswerScriptProvider {}))
+                break ()
+            }
+        }
+        match reused {
+            .Some(ap) => {
+                ap.override_calc = cmd.override_calc
+                ap.debounce_ms = cmd.debounce_ms
+                ap.answer_format = cmd.answer_format
+                ap.worker_mode = cmd.worker_mode
+                next.push(move ap)
+            }
+            .None => next.push(AnswerScriptProvider {
+                uri_key: cmd.uri_key.clone(),
+                slug,
+                pack_title: cmd.pack_title.clone(),
+                argv,
+                cwd: cmd.cwd.clone(),
+                app_path: cmd.app_path.clone(),
+                symbol: if cmd.symbol.len() > 0 { cmd.symbol.clone() } else { "equal" },
+                tint: cmd.tint,
+                override_calc: cmd.override_calc,
+                debounce_ms: cmd.debounce_ms,
+                answer_format: cmd.answer_format,
+                worker_mode: cmd.worker_mode,
+                sensitive: cmd.sensitive,
+            })
+        }
+    }
+    st.live.plugin_root.answer_providers = move next
+}
+
+priv fn ans_json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    for i: u64 in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' || b == '\\' { out.push_byte('\\'); out.push_byte(b) }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b >= ' ' { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    bytes_into_str(out)
+}
+
+priv fn app_answer_dispatch_one(mut st: LauncherState, host: HostHandle, idx: u64, query: str) needs { Extensions } {
+    if idx >= st.live.plugin_root.answer_providers.len() { return () }
+    let seq = st.live.plugin_root.next_answer_seq
+    st.live.plugin_root.next_answer_seq = seq + 1
+    let ap = st.live.plugin_root.answer_providers[idx].clone()
+    st.live.plugin_root.answer_providers[idx].active_seq = seq
+    let tag = "$ANS_TAG_PREFIX$idx:$seq"
+    let base_mode = script_mode_code(ScriptMode.Silent)
+    if ap.worker_mode is ExtWorkerMode.Stdio {
+        let req_line = match ap.answer_format {
+            ExtAnswerFormat.Json => "{\"id\":$seq,\"query\":${ans_json_escape_str(query)},\"mode\":\"answer\"}\n"
+            _ => "$query\n"
+        }
+        st.live.plugin_root.answer_worker_reqs.push(AnswerWorkerReq {
+            idx,
+            seq,
+            argv: ap.argv.clone(),
+            cwd: ap.cwd.clone(),
+            req_line,
+        })
+        st.live.plugin_root.answer_worker_busy = true
+    } else {
+        let expanded = ext_expand_argv(ap.argv, ExtSubstContext { arg: query.clone(), arg_name: "arg" }, false)
+        let _ = host_ext_run_argv(host, tag, expanded, base_mode, ExtRunContext {
+            stdin_text: "",
+            cwd: ap.cwd.clone(),
+            selection: "",
+            app_path: ap.app_path.clone(),
+        })
+    }
+}
+
+priv fn app_answer_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices } {
+    if !st.visible || !(st.mode is ViewMode.Root) { return () }
+    let due = st.live.plugin_root.answer_due_ns
+    if due == 0 || now_ns < due { return () }
+    st.live.plugin_root.answer_due_ns = 0
+    if !(st.scope is SearchScope.Root) || st.input.active_arg is .Some || std.text.trim(st.query).len() == 0 {
+        return ()
+    }
+    let q = st.query.clone()
+    app_answer_sync_providers(mut st)
+    let count = st.live.plugin_root.answer_providers.len()
+    for i: u64 in 0..count {
+        app_answer_dispatch_one(mut st, host, i, q)
+    }
+}
+
+priv fn ans_parse_pair(raw: str, prefix: str) -> Option<(u64, u64)> {
+    if !raw.starts_with(prefix) { return .None }
+    let rest = raw[prefix.len()..raw.len()].clone()
+    let parts = std.text.split(rest, ":")
+    if parts.len() != 2 { return .None }
+    let a = (try std.text.parse_u64(parts[0])).ok() ?? return .None
+    let b = (try std.text.parse_u64(parts[1])).ok() ?? return .None
+    .Some((a, b))
+}
+
+/// Deliver a completed line from the pure-Blood `std.sys.spawn_io` stdio worker pool.
+priv fn app_answer_worker_deliver(
+    mut st: LauncherState,
+    host: HostHandle,
+    idx: u64,
+    seq: u64,
+    output: str,
+) needs { AppServices, std.sys.Clock } {
+    if idx >= st.live.plugin_root.answer_providers.len() { return () }
+    if st.live.plugin_root.answer_providers[idx].active_seq != seq { return () }
+    if !st.visible || !(st.mode is ViewMode.Root) { return () }
+    let q = st.query.clone()
+    if q != st.live.plugin_root.answer_pending_query { return () }
+    let ap = st.live.plugin_root.answer_providers[idx].clone()
+    st.live.plugin_root.answer_providers[idx].answer = ans_parse_output(ap, q, output)
+    st.live.plugin_root.answer_providers[idx].last_query = q
+    app_plugin_root_rebuild_preserving_sel(mut st, host)
+}
+
+/// Handle a completed `ans:<idx>:<seq>` direct-`argv` Answer provider result.
+priv fn app_answer_script_result(mut st: LauncherState, host: HostHandle, res: ScriptRunResult, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let _ = now_ns
+    let .Some((idx, seq)) = ans_parse_pair(res.path, ANS_TAG_PREFIX) else { return false }
+    if idx >= st.live.plugin_root.answer_providers.len() { return true }
+    if st.live.plugin_root.answer_providers[idx].active_seq != seq { return true }
+    if !st.visible || !(st.mode is ViewMode.Root) { return true }
+    let q = st.query.clone()
+    if q != st.live.plugin_root.answer_pending_query { return true }
+    let card: Option<plugin.AnswerCard> = if res.exit_code == 0 {
+        let ap = st.live.plugin_root.answer_providers[idx].clone()
+        ans_parse_output(ap, q, res.output)
+    } else {
+        .None
+    }
+    st.live.plugin_root.answer_providers[idx].answer = card
+    st.live.plugin_root.answer_providers[idx].last_query = q
+    app_plugin_root_rebuild_preserving_sel(mut st, host)
+    true
+}
+
+/// Handle a completed `pexec:<instance_id>:<req_id>` WASM `plugin.Exec` result.
+priv fn app_plugin_exec_result(mut st: LauncherState, host: HostHandle, res: ScriptRunResult, now_ns: u64) -> bool needs { AppServices, std.sys.Clock } {
+    let .Some((instance_id, raw_req_id)) = ans_parse_pair(res.path, PEXEC_TAG_PREFIX) else { return false }
+    let ev = plugin.Event.ExecDone {
+        id: plugin.ReqId { raw: raw_req_id },
+        result: .Ok(plugin.ExecOutput {
+            exit_code: res.exit_code.to_i32(),
+            stdout: std.bytes.of_str(res.output),
+            stderr: [],
+            timed_out: res.exit_code == 124,
+        }),
+    }
+    if st.live.plugin.inst is .Some && st.live.plugin.instance_id == instance_id {
+        app_plugin_send_event(mut st, host, ev, now_ns)
+        return true
+    }
+    for i: u64 in 0..st.live.plugin_root.inline_providers.len() {
+        if st.live.plugin_root.inline_providers[i].instance_id == instance_id {
+            app_plugin_inline_send_event(mut st, host, i, ev, now_ns, true)
+            return true
+        }
+    }
+    true
+}
+
+/// Handle Return / Ctrl+K action on a TOML `argv` `mode = "answer"` card.
+priv fn app_answer_script_action(
+    mut st: LauncherState,
+    host: HostHandle,
+    uri_key: str,
+    action_id: str,
+    now_ns: u64,
+) -> bool needs { AppServices, std.sys.Clock } {
+    for ap in st.live.plugin_root.answer_providers {
+        if ap.uri_key != uri_key { continue }
+        let .Some(card) = ap.answer else { return true }
+        let base_copy = if card.copy_text.len() > 0 { card.copy_text.clone() } else { card.value.clone() }
+        let out_text = if action_id == "copy_expr" { "${card.from} = ${base_copy}" } else { base_copy }
+        if action_id == "paste" {
+            st.panel.reset_to_root_on_show = true
+            app_paste_back_text(mut st, host, out_text, "Result", false, now_ns)
+        } else {
+            app_copy_to_clipboard(mut st, host, out_text, "Copied result", now_ns)
+        }
+        return true
+    }
+    false
+}

@@ -130,6 +130,18 @@ priv fn plugin_root_drain_outcome(
                     HttpRouter.remove(mut st.live.http, router_id)
                 }
             }
+            .ExecRun(ex) => {
+                let tag = "$PEXEC_TAG_PREFIX${ctx.instance_id}:${ex.req_id.raw}"
+                let mode_code = script_mode_code(ScriptMode.Silent)
+                let stdin_text = (try std.text.from_utf8(ex.stdin)).ok() ?? ""
+                if !host_ext_run_argv(host, tag, ex.argv, mode_code, ExtRunContext { stdin_text, cwd: "", selection: "", app_path: "" }) {
+                    follow_ups.push(.ExecDone {
+                        id: ex.req_id,
+                        result: .Err(plugin.Error { kind: .Io, detail: "exec failed to start" }),
+                    })
+                }
+            }
+            .ExecCancel(_) => ()
             .ClipWrite { clip, ttl_ms } => {
                 let _ = ttl_ms
                 let cctx = PluginClipContext { slug: ctx.slug.clone(), title: ctx.title.clone(), instance_id: ctx.instance_id, grants: ctx.grants.clone(), is_root: true }
@@ -193,8 +205,9 @@ priv fn plugin_root_close_widget_entry(mut st: LauncherState, host: HostHandle, 
     }
 }
 
-/// Schedule or clear the 120 ms debounced inline Root query (called from `app_rebuild_rows`).
+/// Schedule or clear the debounced inline Root query and answer-script providers (called from `app_rebuild_rows`).
 priv fn app_plugin_inline_prepare(mut st: LauncherState, now_ns: u64) {
+    app_answer_prepare(mut st, now_ns)
     if std.text.trim(st.query).len() == 0 {
         st.live.plugin_root.inline_pending_query = ""
         st.live.plugin_root.inline_due_ns = 0
@@ -218,11 +231,12 @@ priv fn app_plugin_inline_prepare(mut st: LauncherState, now_ns: u64) {
 
 /// Merge fresh inline provider rows into `st.rows`.
 priv fn app_plugin_merge_inline_rows(mut st: LauncherState) {
-    plugin_merge_inline_rows(mut st.rows, st.live.plugin_root.inline_providers, st.query)
+    plugin_merge_inline_and_answers(mut st.rows, st.live.plugin_root.inline_providers, st.live.plugin_root.answer_providers, st.query)
 }
 
 /// Close and drop all inline provider instances on panel hide, cancelling in-flight HTTP.
 priv fn app_plugin_root_on_hide(mut st: LauncherState, host: HostHandle) needs { Http, Store } {
+    app_answer_on_hide(mut st)
     st.live.plugin_root.inline_due_ns = 0
     st.live.plugin_root.inline_pending_query = ""
     st.live.plugin_root.inline_menu_actions.clear()
@@ -439,6 +453,7 @@ priv fn app_plugin_inline_tick_providers(mut st: LauncherState, host: HostHandle
 /// Drain pending inline yields/timers, then run due debounced inline Root queries.
 priv fn app_plugin_root_tick(mut st: LauncherState, host: HostHandle, now_ns: u64) needs { AppServices, std.sys.Clock } {
     if !st.visible || !(st.mode is ViewMode.Root) { return () }
+    app_answer_tick(mut st, host, now_ns)
     app_plugin_inline_tick_providers(mut st, host, now_ns)
     if !st.visible || !(st.mode is ViewMode.Root) { return () }
     let due = st.live.plugin_root.inline_due_ns
@@ -542,6 +557,7 @@ priv fn app_plugin_inline_trigger_action(
         return ()
     }
     if app_try_arm_plugin_inline_confirm(mut st, uri_key, item_id, act, now_ns) { return () }
+    if app_answer_script_action(mut st, host, uri_key, action_id, now_ns) { return () }
     app_plugin_inline_send_action(mut st, host, uri_key, action_id, item_id, now_ns)
 }
 

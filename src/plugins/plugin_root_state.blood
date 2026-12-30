@@ -29,6 +29,7 @@ pub struct InlineProvider {
     pub inst: Option<plugin.host.PluginInstance> = .None
     pub instance_id: u64 = 0
     pub items: Vec<plugin.ListItem> = []
+    pub answer: Option<plugin.AnswerCard> = .None
     pub loading: bool = false
     pub fallback_only: bool = false
     pub last_query: str = ""
@@ -80,6 +81,35 @@ pub struct PluginHookEntry {
     pub trapped: bool = false
 }
 
+/// One active `mode = "answer"` direct-`argv` provider declared in `switchblade.toml`.
+pub struct AnswerScriptProvider {
+    pub uri_key: str = ""
+    pub slug: str = ""
+    pub pack_title: str = ""
+    pub argv: Vec<str> = []
+    pub cwd: str = ""
+    pub app_path: str = ""
+    pub symbol: str = "equal"
+    pub tint: ExtTint = ExtTint.Accent
+    pub override_calc: bool = false
+    pub debounce_ms: u32 = 80
+    pub answer_format: ExtAnswerFormat = ExtAnswerFormat.Text
+    pub worker_mode: ExtWorkerMode = ExtWorkerMode.Spawn
+    pub sensitive: bool = false
+    pub active_seq: u64 = 0
+    pub last_query: str = ""
+    pub answer: Option<plugin.AnswerCard> = .None
+}
+
+/// Pure-value request queued for the cross-platform `std.sys.spawn_io` stdio worker pool.
+pub struct AnswerWorkerReq {
+    pub idx: u64 = 0
+    pub seq: u64 = 0
+    pub argv: Vec<str> = []
+    pub cwd: str = ""
+    pub req_line: str = ""
+}
+
 /// Root-level WASM plugin state: debounced inline search providers, cached widget cards,
 /// opt-in panel lifecycle hook sessions, and the monotonic instance ID counter shared with
 /// `ViewMode.Plugin` for HTTP routing.
@@ -87,6 +117,12 @@ pub struct PluginRootState {
     pub inline_due_ns: u64 = 0
     pub inline_pending_query: str = ""
     pub inline_providers: Vec<InlineProvider> = []
+    pub answer_due_ns: u64 = 0
+    pub answer_pending_query: str = ""
+    pub answer_providers: Vec<AnswerScriptProvider> = []
+    pub answer_worker_reqs: Vec<AnswerWorkerReq> = []
+    pub answer_worker_busy: bool = false
+    pub next_answer_seq: u64 = 1
     /// `(uri_key, action_id, item_id)` entries indexed by `RowActionKind.PluginAction { index }`.
     pub inline_menu_actions: Vec<(str, str, str)> = []
     pub plugin_widgets: Vec<PluginWidgetEntry> = []
@@ -170,11 +206,89 @@ priv fn plugin_inline_display_row(p: InlineProvider, item: plugin.ListItem) -> D
     }
 }
 
+priv const PLUGIN_ANSWER_ITEM_ID: str = "__answer__"
+
+priv fn plugin_answer_default_actions() -> Vec<plugin.Action> {
+    [
+        plugin.action("copy", "Copy Result", icon: "doc.on.doc"),
+        plugin.action("paste", "Paste Result", icon: "doc.on.clipboard"),
+        plugin.action("copy_expr", "Copy Expression = Result", icon: "doc.text"),
+    ]
+}
+
+priv fn plugin_answer_display_row(
+    uri_key: str,
+    pack_title: str,
+    symbol: str,
+    tint: ExtTint,
+    sensitive: bool,
+    card: plugin.AnswerCard,
+) -> DisplayRow {
+    let copy_text = if card.copy_text.len() > 0 { card.copy_text.clone() } else { card.value.clone() }
+    let kind_label = if pack_title.len() > 0 { pack_title.clone() } else { "Answer" }
+    let acts = if card.actions.len() > 0 { card.actions.clone() } else { plugin_answer_default_actions() }
+    let run_label = match plugin_first_safe_action(acts, PLUGIN_ANSWER_ITEM_ID) {
+        .Some((_, _, title)) => title
+        .None => "Copy"
+    }
+    DisplayRow {
+        kind: DisplayRowKind.PluginInline,
+        title: card.value.clone(),
+        subtitle: card.subtitle.clone(),
+        kind_label,
+        copy_text,
+        answer_from: card.from.clone(),
+        answer_arrow: card.op == "arrow",
+        uri_key: "${uri_key}#$PLUGIN_ANSWER_ITEM_ID",
+        run_label,
+        ext_tint: tint,
+        sf_symbol: if symbol.len() > 0 { symbol.clone() } else { "equal" },
+        sensitive,
+        plugin_uri: uri_key.clone(),
+        plugin_item_id: PLUGIN_ANSWER_ITEM_ID,
+    }
+}
+
 /// Merge fresh inline plugin items (matching `query`) into `rows`.
-/// Non-`fallback_only` items are inserted before fallback rows; `fallback_only` items are
-/// appended only when `rows` has zero non-fallback regular rows.
+/// Answer cards are placed at the top of Root's Answer section (replacing built-in
+/// `Calc`/`Convert` rows when `replace_builtin` is set). Non-`fallback_only` items are
+/// inserted before fallback rows; `fallback_only` items are appended only when `rows`
+/// has zero non-fallback regular rows.
 priv fn plugin_merge_inline_rows(mut rows: Vec<DisplayRow>, providers: Vec<InlineProvider>, query: str) {
-    if std.text.trim(query).len() == 0 || providers.len() == 0 { return () }
+    plugin_merge_inline_and_answers(mut rows, providers, [], query)
+}
+
+priv fn plugin_merge_inline_and_answers(
+    mut rows: Vec<DisplayRow>,
+    providers: Vec<InlineProvider>,
+    answer_providers: Vec<AnswerScriptProvider>,
+    query: str,
+) {
+    if std.text.trim(query).len() == 0 || (providers.len() == 0 && answer_providers.len() == 0) { return () }
+    let answer_rows: Vec<DisplayRow> = []
+    let replace_builtin = false
+    for p in providers {
+        if p.trapped || p.last_query != query { continue }
+        if p.answer is .Some(card) && card.from.len() > 0 && card.value.len() > 0 {
+            if card.replace_builtin { replace_builtin = true }
+            answer_rows.push(plugin_answer_display_row(p.uri_key, p.pack_title, p.symbol, p.tint, p.grants.sensitive, card))
+        }
+    }
+    for ap in answer_providers {
+        if ap.last_query != query { continue }
+        if ap.answer is .Some(card) && card.from.len() > 0 && card.value.len() > 0 {
+            if card.replace_builtin || ap.override_calc { replace_builtin = true }
+            answer_rows.push(plugin_answer_display_row(ap.uri_key, ap.pack_title, ap.symbol, ap.tint, ap.sensitive, card))
+        }
+    }
+    if replace_builtin {
+        let kept: Vec<DisplayRow> = Vec.with_capacity<DisplayRow>(rows.len())
+        for r in rows {
+            if r.kind is DisplayRowKind.Calc || r.kind is DisplayRowKind.Convert { continue }
+            kept.push(r.clone())
+        }
+        rows = move kept
+    }
     let regular_count: u64 = 0
     let first_fb: u64 = rows.len()
     for i: u64 in 0..rows.len() {
@@ -197,7 +311,7 @@ priv fn plugin_merge_inline_rows(mut rows: Vec<DisplayRow>, providers: Vec<Inlin
             total = total + 1
         }
     }
-    if regular_count == 0 {
+    if regular_count == 0 && answer_rows.len() == 0 {
         for p in providers {
             if total >= PLUGIN_INLINE_MAX_TOTAL { break () }
             if p.trapped || !p.fallback_only || p.last_query != query || p.items.len() == 0 { continue }
@@ -209,8 +323,9 @@ priv fn plugin_merge_inline_rows(mut rows: Vec<DisplayRow>, providers: Vec<Inlin
             }
         }
     }
-    if normal_rows.len() == 0 && fb_rows.len() == 0 { return () }
-    let out: Vec<DisplayRow> = Vec.with_capacity<DisplayRow>(rows.len() + normal_rows.len() + fb_rows.len())
+    if answer_rows.len() == 0 && normal_rows.len() == 0 && fb_rows.len() == 0 && !replace_builtin { return () }
+    let out: Vec<DisplayRow> = Vec.with_capacity<DisplayRow>(answer_rows.len() + rows.len() + normal_rows.len() + fb_rows.len())
+    out.append_move(move answer_rows)
     for i: u64 in 0..first_fb {
         out.push(rows[i].clone())
     }
@@ -224,6 +339,21 @@ priv fn plugin_merge_inline_rows(mut rows: Vec<DisplayRow>, providers: Vec<Inlin
 
 priv fn plugin_inline_find_item(pr: PluginRootState, uri_key: str, item_id: str) -> Option<plugin.ListItem> {
     if uri_key.len() == 0 { return .None }
+    if item_id == PLUGIN_ANSWER_ITEM_ID {
+        for p in pr.inline_providers {
+            if p.uri_key != uri_key { continue }
+            let .Some(card) = p.answer else { return .None }
+            let acts = if card.actions.len() > 0 { card.actions.clone() } else { plugin_answer_default_actions() }
+            return .Some(plugin.ListItem { id: PLUGIN_ANSWER_ITEM_ID, title: card.value.clone(), subtitle: card.subtitle.clone(), actions: acts })
+        }
+        for ap in pr.answer_providers {
+            if ap.uri_key != uri_key { continue }
+            let .Some(card) = ap.answer else { return .None }
+            let acts = if card.actions.len() > 0 { card.actions.clone() } else { plugin_answer_default_actions() }
+            return .Some(plugin.ListItem { id: PLUGIN_ANSWER_ITEM_ID, title: card.value.clone(), subtitle: card.subtitle.clone(), actions: acts })
+        }
+        return .None
+    }
     for p in pr.inline_providers {
         if p.uri_key != uri_key { continue }
         for it in p.items {
@@ -368,11 +498,13 @@ priv fn plugin_inline_store_view(mut p: InlineProvider, view: plugin.View) {
                 capped.push(iv.items[i].clone())
             }
             p.items = move capped
+            p.answer = iv.answer.clone()
             p.loading = iv.loading
             p.fallback_only = iv.fallback_only
         }
         _ => {
             p.items.clear()
+            p.answer = .None
             p.loading = false
             p.fallback_only = false
         }
@@ -397,11 +529,24 @@ priv fn plugin_pop_due_timer(
 priv fn plugin_inline_next_wait_ms(st: LauncherState, now_ns: u64) -> Option<u64> {
     if !st.visible || !(st.mode is ViewMode.Root) { return .None }
     let best: Option<u64> = .None
+    if st.live.plugin_root.answer_worker_busy || st.live.plugin_root.answer_worker_reqs.len() > 0 {
+        return .Some(2)
+    }
+    let ans_due = st.live.plugin_root.answer_due_ns
+    if ans_due > 0 {
+        if now_ns >= ans_due { return .Some(1) }
+        let rem_ms = (ans_due - now_ns + 999_999) / 1_000_000
+        best = .Some(if rem_ms == 0 { 1 } else { rem_ms })
+    }
     let due = st.live.plugin_root.inline_due_ns
     if due > 0 {
         if now_ns >= due { return .Some(1) }
         let rem_ms = (due - now_ns + 999_999) / 1_000_000
-        best = .Some(if rem_ms == 0 { 1 } else { rem_ms })
+        let w = if rem_ms == 0 { 1 } else { rem_ms }
+        best = match best {
+            .Some(cur) => .Some(std.num.min(cur, w))
+            .None => .Some(w)
+        }
     }
     let mono_ms = now_ns / 1_000_000
     for i: u64 in 0..st.live.plugin_root.inline_providers.len() {

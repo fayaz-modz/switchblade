@@ -79,7 +79,7 @@ one-line description to list it here.
 Plugins depend only on `plugin` (`libs/plugin/`; no `ffi` block and no `@export` boilerplate). Time, randomness,
 and logging use Blood's standard services directly (`std.sys.Clock`, `std.sys.Random`, `std.Log`);
 launcher capabilities live in `plugin.Http`, `plugin.Clipboard`, `plugin.Store`, `plugin.Secrets`,
-`plugin.Notify`, `plugin.Shell`, `plugin.Timer`, and `plugin.Budget`.
+`plugin.Notify`, `plugin.Shell`, `plugin.Exec`, `plugin.Timer`, and `plugin.Budget`.
 
 `scripts/build-plugin.sh` stages `libs/plugin/` and the guest runtime `plugins/wasm/`
 (`plugin.wasm.Live`) and generates the WebAssembly ABI v1 entry shim automatically around one of
@@ -121,13 +121,14 @@ store = false               # scoped ordered KV (4 MiB, atomic CAS)
 secrets = false             # scoped private 0600 secret store + outbound HTTP header injection
 notify = true               # attributed footer/HUD toasts
 open = ["https://"]         # allowlisted outbound URL schemes (file:/javascript:/data: always blocked)
+exec_allow = []             # allowlisted executables for plugin.Exec (basename or exact path, no shell)
 selection = false           # receive selected text on command launch
 sensitive = false           # omit from launch history and frecency
 
 [[commands]]
 name = "top"
 title = "Hacker News"
-mode = "view"               # "view" | "no-view" | "inline"
+mode = "view"               # "view" | "no-view" | "inline" | "answer"
 keywords = ["hn", "news"]
 
 [[widgets]]                 # optional; schema = 2 also allows widget-only manifests
@@ -150,6 +151,12 @@ on_hide = false             # receive Event.PanelHide { mode } once before the p
   `fallback_only = true` items append only when there are zero non-fallback regular rows. `Return`
   runs the first non-destructive action, `⌘K` lists all item actions, and `Tab` applies a non-empty
   `completion`. Inline instances close and zero their memory when the panel hides.
+- **Root Answer card (`mode = "answer"` / `View.Inline.answer`):** Return an `AnswerCard` via
+  `plugin.inline(items, answer: .Some(plugin.answer(from, value, subtitle:, op:, copy_text:, replace_builtin:, actions:)))`
+  to render in Root's native centered Answer card (`op` is `"equal"` or `"arrow"`). When
+  `replace_builtin = true`, the card replaces built-in Calculator and Convert rows for that query.
+  Pair with `[capabilities].exec_allow` and `plugin.Exec` to run allowlisted local tools directly
+  (up to 4 in flight, completion delivered as `Event.ExecDone`) without running a local HTTP server.
 - **Root widget strip:** Each `[[widgets]]` entry on an enabled `schema = 2` pack is refreshed while
   the panel is live and visible using `Trigger.Widget { name }` (at most once per `refresh_s`,
   minimum 60 s). The host caches the returned `View.Widget(WidgetCard)`, closes the instance as soon

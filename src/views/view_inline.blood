@@ -61,7 +61,9 @@ pub enum AnswerWidget {
 /// The operator between an answer row's source and its value.
 @budget(max_heap_allocs: 0)
 priv fn answer_op_symbol(row: DisplayRow) -> str {
-    if row.kind is DisplayRowKind.Calc { "equal" } else { "arrow.right" }
+    if row.kind is DisplayRowKind.Calc { "equal" }
+    else if row.kind is DisplayRowKind.PluginInline { if row.answer_arrow { "arrow.right" } else { "equal" } }
+    else { "arrow.right" }
 }
 
 /// Where a contrast title's `  ·  ` separator starts, or the title's length when it has none.

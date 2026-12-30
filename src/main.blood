@@ -534,10 +534,14 @@ priv fn app_run(host: HostHandle, mut st: LauncherState, mut vs: LauncherViewSta
     provide { Arena } {
         let ev_buf: [ui.HostEvent] = std.slice.new<ui.HostEvent>(170, host_event_zero())
         let clip_buf: [u8] = std.slice.new<u8>(CLIP_POLL_CAP, 0)
+        let workers: Vec<AnswerWorker> = []
         while !st.should_quit {
             let wait_ms = app_next_wait_ms(st, vs)
             app_step_frame(host, mut st, mut vs, wait_ms, mut ev_buf, mut clip_buf)
+            app_answer_workers_tick(mut workers, mut st, host, std.sys.Clock.now())
+            if !st.should_quit && st.visible && st.dirty { app_present(host, mut st, mut vs, std.sys.Clock.now()) }
         }
+        app_answer_workers_close(move workers)
     }
     app_shutdown(host, mut st, vs, true)
 }

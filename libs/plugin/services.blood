@@ -170,6 +170,14 @@ pub service Budget {
     fn yield_now()
 }
 
+/// Asynchronous allowlisted direct-argv execution gated by `[capabilities].exec_allow`.
+pub service Exec {
+    /// Spawn `request.argv` directly (no shell); completion arrives as `Event.ExecDone`.
+    fn run(request: ExecRequest) -> ReqId fails { Error }
+    /// Cancel an in-flight exec request.
+    fn cancel(id: ReqId)
+}
+
 /// Return `err.detail` when non-empty, otherwise `fallback`.
 pub fn Error.message(err: Error, fallback: str) -> str {
     if err.detail.is_empty() { fallback.clone() } else { err.detail.clone() }

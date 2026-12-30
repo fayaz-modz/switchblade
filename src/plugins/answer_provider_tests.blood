@@ -1,0 +1,184 @@
+/// Tests for extensible Answer Card providers (`mode = "answer"`, `View.Inline.answer`, `plugin.Exec`).
+namespace switchblade
+
+test "answer provider TOML parses mode answer, format, worker, debounce, and override_calc" {
+    let toml = """
+schema = 1
+slug = "qalc-ans"
+title = "Qalculate"
+icon = "equal"
+tint = "teal"
+
+[capabilities]
+exec = true
+
+[[commands]]
+name = "answer"
+title = "Qalculate"
+mode = "answer"
+override_calc = true
+debounce_ms = 60
+format = "json"
+worker = "stdio"
+argv = ["qalc", "-t", "{arg}"]
+"""
+    let parsed = parse_ext_manifest(toml, true)
+    assert parsed.ok
+    assert parsed.manifest.commands.len() == 1
+    let c = parsed.manifest.commands[0]
+    assert c.answer_mode
+    assert c.override_calc
+    assert c.debounce_ms == 60
+    assert c.answer_format is ExtAnswerFormat.Json
+    assert c.worker_mode is ExtWorkerMode.Stdio
+}
+
+test "answer provider schema 2 parses exec_allow and AnswerCard CBOR round-trips" {
+    let toml = """
+schema = 2
+abi = 1
+slug = "qalc-wasm"
+title = "Qalculate WASM"
+wasm = "plugin.wasm"
+
+[capabilities]
+exec_allow = ["qalc", "/usr/bin/python3"]
+
+[[commands]]
+name = "answer"
+title = "Qalculate Answer"
+mode = "answer"
+"""
+    let parsed = parse_ext_manifest(toml, true)
+    assert parsed.ok
+    assert parsed.manifest.wasm_grants.exec_allow.len() == 2
+    assert plugin.exec_bin_allowed("/usr/bin/qalc", parsed.manifest.wasm_grants.exec_allow)
+    assert plugin.exec_bin_allowed("/usr/bin/python3", parsed.manifest.wasm_grants.exec_allow)
+    assert !plugin.exec_bin_allowed("/bin/sh", parsed.manifest.wasm_grants.exec_allow)
+
+    let card = plugin.answer("100 USD to INR", "₹9,367.98",
+        subtitle: "Approximate",
+        op: "arrow",
+        copy_text: "9367.98",
+        replace_builtin: true,
+    )
+    let view = plugin.inline([], answer: .Some(card))
+    let enc = plugin.encode_view(view)
+    let dec = plugin.decode_view(enc).ok() ?? plugin.View.None
+    match dec {
+        .Inline(iv) => {
+            let .Some(got) = iv.answer else { assert false; return }
+            assert got.from == "100 USD to INR"
+            assert got.value == "₹9,367.98"
+            assert got.subtitle == "Approximate"
+            assert got.op == "arrow"
+            assert got.copy_text == "9367.98"
+            assert got.replace_builtin
+        }
+        _ => assert false,
+    }
+}
+
+test "ans_parse_output parses text, tsv, and json formats and handles skip" {
+    let ap_text = AnswerScriptProvider { answer_format: ExtAnswerFormat.Text }
+    let t = ans_parse_output(ap_text, "2+2", "4\n")
+    assert t is .Some(c) && c.value == "4" && c.from == "2+2"
+    assert ans_parse_output(ap_text, "firefox", "firefox\n") is .None
+
+    let ap_tsv = AnswerScriptProvider { answer_format: ExtAnswerFormat.Tsv }
+    let tv = ans_parse_output(ap_tsv, "10 km to mi", "6.21 mi\tDistance\t10 km\tarrow\t6.21\n")
+    match tv {
+        .Some(c) => {
+            assert c.value == "6.21 mi"
+            assert c.subtitle == "Distance"
+            assert c.from == "10 km"
+            assert c.op == "arrow"
+            assert c.copy_text == "6.21"
+        }
+        .None => assert false,
+    }
+
+    let ap_json = AnswerScriptProvider { answer_format: ExtAnswerFormat.Json }
+    assert ans_parse_output(ap_json, "firefox", "{\"skip\":true}") is .None
+    let jv = ans_parse_output(ap_json, "1GB / 2MB/s", "{\"from\":\"1GB / 2MB/s\",\"value\":\"8 min + 20 s\",\"subtitle\":\"Qalculate\",\"op\":\"equal\",\"copy\":\"500 s\",\"replace\":true}")
+    match jv {
+        .Some(c) => {
+            assert c.from == "1GB / 2MB/s"
+            assert c.value == "8 min + 20 s"
+            assert c.subtitle == "Qalculate"
+            assert c.op == "equal"
+            assert c.copy_text == "500 s"
+            assert c.replace_builtin
+        }
+        .None => assert false,
+    }
+}
+
+test "plugin_merge_inline_and_answers promotes AnswerCard and replaces built-in calc" {
+    let calc_row = DisplayRow { kind: DisplayRowKind.Calc, title: "4", subtitle: "", kind_label: "Calculator", copy_text: "4", answer_from: "2+2" }
+    let app_row = DisplayRow { kind: DisplayRowKind.App, title: "Calculator", subtitle: "", kind_label: "Application", copy_text: "Calculator" }
+    let rows: Vec<DisplayRow> = [calc_row, app_row]
+    let ap = AnswerScriptProvider {
+        uri_key: "ext:qalc-ans/answer",
+        pack_title: "Qalculate",
+        override_calc: true,
+        last_query: "2+2",
+        answer: .Some(plugin.answer("2+2", "4 (exact)", op: "arrow", replace_builtin: true)),
+    }
+    plugin_merge_inline_and_answers(mut rows, [], [ap], "2+2")
+    assert rows.len() == 2
+    assert rows[0].kind is DisplayRowKind.PluginInline
+    assert rows[0].title == "4 (exact)"
+    assert rows[0].answer_from == "2+2"
+    assert row_is_answer(rows[0])
+    assert answer_op_symbol(rows[0]) == "arrow.right"
+    assert rows[1].kind is DisplayRowKind.App
+}
+
+test "app_answer_workers_tick runs a persistent stdio worker via std.sys.spawn_io" {
+    provide { std.sys.Host, AppTest } {
+        let st = test_launcher(ViewMode.Root, true)
+        let host = HostHandle { raw: 0 }
+        st.visible = true
+        st.demo = false
+        st.headless = false
+        st.mode = ViewMode.Root
+        st.query = "1GB / 2MB/s"
+        st.live.plugin_root.answer_pending_query = "1GB / 2MB/s"
+        st.live.plugin_root.answer_providers = [AnswerScriptProvider {
+            uri_key: "ext:test-ans/answer",
+            pack_title: "Qalculate",
+            argv: ["/bin/sh", "-c", "while IFS= read -r _; do printf '{\"from\":\"1GB / 2MB/s\",\"value\":\"8 min + 20 s\",\"subtitle\":\"Qalculate\",\"op\":\"equal\",\"replace\":true}\\n'; done"],
+            override_calc: true,
+            answer_format: ExtAnswerFormat.Json,
+            worker_mode: ExtWorkerMode.Stdio,
+            active_seq: 1,
+        }]
+        st.live.plugin_root.answer_worker_reqs = [AnswerWorkerReq {
+            idx: 0,
+            seq: 1,
+            argv: st.live.plugin_root.answer_providers[0].argv.clone(),
+            cwd: "",
+            req_line: "{\"id\":1,\"query\":\"1GB / 2MB/s\",\"mode\":\"answer\"}\n",
+        }]
+        let workers: Vec<AnswerWorker> = []
+        let deadline_ns = std.sys.Clock.now() + 2_000_000_000
+        while std.sys.Clock.now() < deadline_ns {
+            app_answer_workers_tick(mut workers, mut st, host, std.sys.Clock.now())
+            if st.live.plugin_root.answer_providers[0].answer is .Some { break () }
+        }
+        let got = st.live.plugin_root.answer_providers[0].answer.clone()
+        let promoted = st.rows.len() > 0 && (st.rows[0].kind is DisplayRowKind.PluginInline) && row_is_answer(st.rows[0])
+        app_answer_workers_close(move workers)
+        match got {
+            .Some(card) => {
+                assert card.from == "1GB / 2MB/s"
+                assert card.value == "8 min + 20 s"
+                assert card.subtitle == "Qalculate"
+                assert card.replace_builtin
+            }
+            .None => assert false,
+        }
+        assert promoted
+    }
+}

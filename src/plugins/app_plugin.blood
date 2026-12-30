@@ -397,6 +397,18 @@ priv fn app_plugin_apply_outcome(
                     HttpRouter.remove(mut st.live.http, router_id)
                 }
             }
+            .ExecRun(ex) => {
+                let tag = "$PEXEC_TAG_PREFIX${st.live.plugin.instance_id}:${ex.req_id.raw}"
+                let mode_code = script_mode_code(ScriptMode.Silent)
+                let stdin_text = (try std.text.from_utf8(ex.stdin)).ok() ?? ""
+                if !host_ext_run_argv(host, tag, ex.argv, mode_code, ExtRunContext { stdin_text, cwd: "", selection: "", app_path: "" }) {
+                    follow_ups.push(.ExecDone {
+                        id: ex.req_id,
+                        result: .Err(plugin.Error { kind: .Io, detail: "exec failed to start" }),
+                    })
+                }
+            }
+            .ExecCancel(_) => ()
             .ClipWrite { clip, ttl_ms } => {
                 let _ = ttl_ms
                 let cctx = PluginClipContext { slug: st.live.plugin.slug.clone(), title: st.live.plugin.title.clone(), instance_id: st.live.plugin.instance_id, grants: st.live.plugin.grants.clone(), is_root: false }

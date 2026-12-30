@@ -443,6 +443,26 @@ priv fn http_response_from_cbor(c: Cbor) -> Result<HttpResponse, str> {
     })
 }
 
+priv fn exec_output_to_cbor(out: ExecOutput) -> Cbor {
+    let m: Vec<(str, Cbor)> = []
+    push_kv(mut m, "c", Cbor.int(out.exit_code.to_i64()))
+    push_bytes_if(mut m, "o", out.stdout)
+    push_bytes_if(mut m, "e", out.stderr)
+    push_bool_if(mut m, "to", out.timed_out)
+    .Map(move m)
+}
+
+priv fn exec_output_from_cbor(c: Cbor) -> Result<ExecOutput, str> {
+    expect_map(c)?
+    let code = opt_i64_or(c, "c", 0)?
+    .Ok(ExecOutput {
+        exit_code: code.to_i32(),
+        stdout: opt_bytes_or_empty(c, "o")?,
+        stderr: opt_bytes_or_empty(c, "e")?,
+        timed_out: opt_bool_or(c, "to", false)?,
+    })
+}
+
 // Public InitContext codec.
 
 /// Encode an `InitContext` to canonical CBOR bytes.
@@ -581,6 +601,14 @@ pub fn encode_event(event: Event) -> Vec<u8> {
                 .Err(err) => push_kv(mut m, "err", plugin_error_to_cbor(err)),
             }
         },
+        .ExecDone { id, result } => {
+            push_kv(mut m, "t", .Text("edone"))
+            push_kv(mut m, "i", .Uint(id.raw))
+            match result {
+                .Ok(out) => push_kv(mut m, "ok", exec_output_to_cbor(out)),
+                .Err(err) => push_kv(mut m, "err", plugin_error_to_cbor(err)),
+            }
+        },
         .PasteDone { id, result } => {
             push_kv(mut m, "t", .Text("pdone"))
             push_kv(mut m, "i", .Uint(id.raw))
@@ -676,6 +704,14 @@ pub fn decode_event(data: [u8]) -> Result<Event, str> {
         }
         let ok_node = req_node(c, "ok")?
         return .Ok(.HttpDone { id, result: .Ok(http_response_from_cbor(ok_node)?) })
+    }
+    if tag == "edone" {
+        let id = ReqId { raw: req_u64(c, "i")? }
+        if c.get("err") is .Some(ev) {
+            return .Ok(.ExecDone { id, result: .Err(plugin_error_from_cbor(ev)?) })
+        }
+        let ok_node = req_node(c, "ok")?
+        return .Ok(.ExecDone { id, result: .Ok(exec_output_from_cbor(ok_node)?) })
     }
     if tag == "pdone" {
         let id = ReqId { raw: req_u64(c, "i")? }

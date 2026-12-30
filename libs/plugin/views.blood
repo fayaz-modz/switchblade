@@ -243,10 +243,10 @@ pub fn form(fields: Vec<FormField>, options: FormOptions = FormOptions {}) -> Vi
 }
 
 /// Optional fields for `plugin.inline`.
-@derive(Copy)
 pub struct InlineOptions {
     pub loading: bool = false
     pub fallback_only: bool = false
+    pub answer: Option<AnswerCard> = .None
 }
 
 /// Build a `View.Inline` for Root search results.
@@ -255,7 +255,30 @@ pub fn inline(items: Vec<ListItem>, options: InlineOptions = InlineOptions {}) -
         items: items.clone(),
         loading: options.loading,
         fallback_only: options.fallback_only,
+        answer: options.answer.clone(),
     })
+}
+
+/// Optional fields for `plugin.answer`.
+pub struct AnswerOptions {
+    pub subtitle: str = ""
+    pub op: str = "equal"
+    pub copy_text: str = ""
+    pub replace_builtin: bool = false
+    pub actions: Vec<Action> = []
+}
+
+/// Build an `AnswerCard` rendered in Root's native centered Answer card slot.
+pub fn answer(from: str, value: str, options: AnswerOptions = AnswerOptions {}) -> AnswerCard {
+    AnswerCard {
+        from: from.clone(),
+        value: value.clone(),
+        subtitle: options.subtitle.clone(),
+        op: options.op.clone(),
+        copy_text: if options.copy_text.is_empty() { value.clone() } else { options.copy_text.clone() },
+        replace_builtin: options.replace_builtin,
+        actions: options.actions.clone(),
+    }
 }
 
 /// Optional fields for `plugin.widget`.

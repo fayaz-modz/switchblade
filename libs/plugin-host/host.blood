@@ -66,11 +66,22 @@ pub struct OutboundHttp {
     pub timeout_ms: u32
 }
 
+/// Validated direct-argv exec request ready for the embedding host to execute.
+@derive(Eq)
+pub struct OutboundExec {
+    pub req_id: plugin.ReqId
+    pub argv: Vec<str>
+    pub stdin: Vec<u8>
+    pub timeout_ms: u32
+}
+
 /// Side effect emitted by a plugin during `spawn` or `send_event`.
 @derive(Eq)
 pub enum Effect {
     HttpSend(OutboundHttp)
     HttpCancel(plugin.ReqId)
+    ExecRun(OutboundExec)
+    ExecCancel(plugin.ReqId)
     ClipWrite { clip: plugin.Clip, ttl_ms: u32 }
     ClipPaste { req_id: plugin.ReqId, clip: plugin.Clip, hide: bool }
     Toast { message: str }
@@ -102,6 +113,7 @@ pub struct PluginInstance {
     priv logs: LogRing
     priv next_req_id: u64
     priv in_flight_http: Vec<u64>
+    priv in_flight_exec: Vec<u64>
     priv trapped: bool
     priv last_trap: Option<plugin.TrapInfo>
     priv closed: bool
@@ -225,6 +237,7 @@ pub fn PluginInstance.spawn(
         logs: LogRing.new(),
         next_req_id: 1,
         in_flight_http: [],
+        in_flight_exec: [],
         trapped: false,
         last_trap: .None,
         closed: false,
@@ -318,6 +331,11 @@ pub fn PluginInstance.send_event(
                 return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
             }
         },
+        .ExecDone { id, .. } => {
+            if !remove_in_flight_exec(mut inst, id.raw) {
+                return .Ok(TurnOutcome { dirty: false, effects: [], pending_events: [] })
+            }
+        },
         _ => {},
     }
 
@@ -403,6 +421,7 @@ pub fn PluginInstance.render_view(
 pub fn PluginInstance.close(mut inst: PluginInstance) {
     inst.timers.clear()
     inst.in_flight_http.clear()
+    inst.in_flight_exec.clear()
     inst.cur_input.clear()
     inst.cur_output.clear()
     inst.last_reply.clear()
