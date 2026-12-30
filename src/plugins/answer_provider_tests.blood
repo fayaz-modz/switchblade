@@ -212,6 +212,7 @@ test "app_answer_workers_tick runs a persistent stdio worker via std.sys.spawn_i
             .None => assert false,
         }
         assert promoted
+        assert st.selected == 0
         assert root_viewport(st).row_height(0) == CALC_PREVIEW_H
     }
 }

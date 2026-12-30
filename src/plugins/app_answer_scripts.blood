@@ -279,9 +279,13 @@ priv fn app_answer_worker_deliver(
     let q = st.query.clone()
     if q != st.live.plugin_root.answer_pending_query { return () }
     let ap = st.live.plugin_root.answer_providers[idx].clone()
+    let was_top = st.selected == 0
     st.live.plugin_root.answer_providers[idx].answer = ans_parse_output(ap, q, output)
     st.live.plugin_root.answer_providers[idx].last_query = q
     app_plugin_root_rebuild_preserving_sel(mut st, host)
+    if was_top && st.rows.len() > 0 && row_is_plugin_answer(st.rows[0]) {
+        st.selected = 0
+    }
 }
 
 /// Handle a completed `ans:<idx>:<seq>` direct-`argv` Answer provider result.
@@ -299,9 +303,13 @@ priv fn app_answer_script_result(mut st: LauncherState, host: HostHandle, res: S
     } else {
         .None
     }
+    let was_top = st.selected == 0
     st.live.plugin_root.answer_providers[idx].answer = card
     st.live.plugin_root.answer_providers[idx].last_query = q
     app_plugin_root_rebuild_preserving_sel(mut st, host)
+    if was_top && st.rows.len() > 0 && row_is_plugin_answer(st.rows[0]) {
+        st.selected = 0
+    }
     true
 }
 
